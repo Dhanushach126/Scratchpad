@@ -2,7 +2,7 @@
  * Scratchpad Service Worker
  * Enables PWA installability and basic shell caching.
  */
-const CACHE_NAME = 'scratchpad-v1';
+const CACHE_NAME = 'scratchpad-v3';
 const ASSETS_TO_CACHE = [
   '/',
   '/index.html',
@@ -29,8 +29,14 @@ self.addEventListener('activate', (event) => {
 });
 
 self.addEventListener('fetch', (event) => {
-  // Only cache GET requests that are not Supabase API calls
-  if (event.request.method !== 'GET' || event.request.url.includes('supabase.co')) {
+  const url = new URL(event.request.url);
+  // Skip non-GET, API routes, Supabase, and Backblaze B2 transfers
+  if (
+    event.request.method !== 'GET' ||
+    url.pathname.startsWith('/api/') ||
+    event.request.url.includes('supabase.co') ||
+    event.request.url.includes('backblazeb2.com')
+  ) {
     return;
   }
 
@@ -40,4 +46,3 @@ self.addEventListener('fetch', (event) => {
     })
   );
 });
-

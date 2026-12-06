@@ -1,7 +1,8 @@
 /**
  * File Pad Module
- * Drag-and-drop file & folder uploads to Supabase Storage with image preview,
- * download, delete, folder structure display, and permission-gated actions.
+ * Supports Backblaze B2 S3-compatible direct uploads & downloads (up to 500MB per file, 10GB free)
+ * with automatic fallback to Supabase Storage (50MB limit), folder uploads,
+ * authorized image previews, and folder grouping.
  */
 import { supabase } from './supabase.js';
 import { showToast } from './toast.js';
@@ -11,11 +12,20 @@ let currentPad = null;
 let files = [];
 let canEditFlag = false;
 let collapsedFolders = new Set();
+let b2Configured = null; // null = unchecked, true = Backblaze B2 active, false = Supabase fallback
 
-const MAX_FILE_SIZE = 50 * 1024 * 1024; // 50MB
+const MAX_B2_FILE_SIZE = 500 * 1024 * 1024; // 500MB
+const MAX_SUPABASE_FILE_SIZE = 50 * 1024 * 1024; // 50MB
+const MAX_INLINE_PREVIEW_BYTES = 25 * 1024 * 1024; // Avoid auto-downloading massive raw images as thumbnails
 const IMAGE_TYPES = ['image/jpeg', 'image/png', 'image/gif', 'image/webp', 'image/svg+xml'];
 
+const previewUrlCache = new Map(); // `${padId}:${storagePath}` -> { url, expiresAt }
+
 export function renderFilePad(pad, canEdit) {
+    if (currentPad && currentPad.id !== pad.id) {
+        clearPreviewCacheForPad(currentPad.id);
+    }
+
     currentPad = pad;
     canEditFlag = canEdit;
     files = pad.content?.files || [];
@@ -24,10 +34,95 @@ export function renderFilePad(pad, canEdit) {
     if (!root) return;
 
     renderFileUI(root);
+
+    ensureB2Status().then((configured) => {
+        if (currentPad?.id === pad.id) {
+            updateStorageHint(configured);
+        }
+    });
+}
+
+/**
+ * Clean up all files in Backblaze B2 / Supabase Storage before an entire file pad is deleted.
+ */
+export async function cleanupPadStorage(pad) {
+    const padFiles = pad?.content?.files;
+    if (!pad || pad.type !== 'file' || !Array.isArray(padFiles) || padFiles.length === 0) {
+        return;
+    }
+
+    const b2Keys = padFiles
+        .filter((f) => f?.storageProvider === 'b2' && f?.storagePath)
+        .map((f) => f.storagePath);
+    const supabasePaths = padFiles
+        .filter((f) => f?.storageProvider !== 'b2' && f?.storagePath)
+        .map((f) => f.storagePath);
+
+    if (b2Keys.length > 0) {
+        try {
+            const accessToken = await getAuthAccessToken();
+            if (accessToken) {
+                await fetch('/api/b2-delete', {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json',
+                        Authorization: `Bearer ${accessToken}`
+                    },
+                    body: JSON.stringify({ padId: pad.id, keys: b2Keys })
+                });
+            }
+        } catch (err) {
+            console.warn('Best-effort Backblaze B2 cleanup failed:', err);
+        }
+    }
+
+    if (supabasePaths.length > 0) {
+        try {
+            await supabase.storage.from('pad-files').remove(supabasePaths);
+        } catch (err) {
+            console.warn('Best-effort Supabase cleanup failed:', err);
+        }
+    }
+
+    clearPreviewCacheForPad(pad.id);
+}
+
+async function ensureB2Status() {
+    if (b2Configured !== null) return b2Configured;
+
+    try {
+        const res = await fetch('/api/b2-status');
+        if (res.ok) {
+            const data = await res.json();
+            b2Configured = Boolean(data?.configured);
+            return b2Configured;
+        }
+    } catch (err) {
+        console.warn('Could not check Backblaze B2 status:', err);
+    }
+
+    b2Configured = false;
+    return false;
+}
+
+function getStorageHintText(configured) {
+    if (configured === true) {
+        return 'Max 500MB per file · Backblaze B2';
+    }
+    if (configured === false) {
+        return 'Max 50MB per file · Supabase Storage';
+    }
+    return 'Checking storage limit…';
+}
+
+function updateStorageHint(configured) {
+    const hint = document.getElementById('storage-limit-hint');
+    if (hint) {
+        hint.textContent = getStorageHintText(configured);
+    }
 }
 
 function renderFileUI(root) {
-    // Group files by folder
     const { folders, looseFiles } = groupFilesByFolder(files);
     const hasFolders = Object.keys(folders).length > 0;
 
@@ -38,7 +133,7 @@ function renderFileUI(root) {
                     <div class="file-dropzone" id="file-dropzone">
                         <svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" x2="12" y1="3" y2="15"/></svg>
                         <p>Drag & drop files or folders here, or <span class="file-dropzone-accent">browse files</span></p>
-                        <p style="font-size: var(--font-size-xs); color: var(--color-text-tertiary);">Max 50MB per file</p>
+                        <p id="storage-limit-hint" style="font-size: var(--font-size-xs); color: var(--color-text-tertiary);">${getStorageHintText(b2Configured)}</p>
                         <input type="file" id="file-input" multiple />
                     </div>
                     <button class="file-folder-btn" id="folder-upload-btn" title="Upload entire folder">
@@ -48,7 +143,9 @@ function renderFileUI(root) {
                     </button>
                 </div>
                 <div class="file-upload-progress hidden" id="upload-progress">
-                    <div class="upload-progress-bar" id="upload-progress-bar"></div>
+                    <div class="upload-progress-track">
+                        <div class="upload-progress-bar" id="upload-progress-bar"></div>
+                    </div>
                     <span class="upload-progress-text" id="upload-progress-text">Uploading...</span>
                 </div>
             ` : ''}
@@ -72,6 +169,7 @@ function renderFileUI(root) {
     `;
 
     bindFileEvents(root);
+    loadB2Previews(root);
 }
 
 /**
@@ -83,7 +181,6 @@ function groupFilesByFolder(filesList) {
 
     filesList.forEach((file, index) => {
         if (file.folderPath) {
-            // Use the top-level folder name as the group key
             const topFolder = file.folderPath.split('/')[0];
             if (!folders[topFolder]) folders[topFolder] = [];
             folders[topFolder].push({ file, index });
@@ -128,18 +225,31 @@ function renderFolderGroup(folderName, folderFiles) {
 function renderFileCard(file, index, showPath = false) {
     const isImage = IMAGE_TYPES.includes(file.type);
     const sizeStr = formatFileSize(file.size);
-    // Show the relative path within the folder (excluding top-level folder name)
     const displayPath = showPath && file.folderPath
         ? file.folderPath.split('/').slice(1).join('/')
         : '';
 
+    let previewAttr = '';
+    let previewHtml = `<svg xmlns="http://www.w3.org/2000/svg" width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"/><polyline points="14 2 14 8 20 8"/></svg>`;
+
+    if (isImage) {
+        if (file.storageProvider === 'b2' && file.storagePath) {
+            const cacheKey = `${currentPad?.id}:${file.storagePath}`;
+            const cached = previewUrlCache.get(cacheKey);
+            if (cached && cached.expiresAt > Date.now()) {
+                previewHtml = `<img src="${escapeAttr(cached.url)}" alt="${escapeAttr(file.name)}" loading="lazy" />`;
+            } else if ((file.size || 0) <= MAX_INLINE_PREVIEW_BYTES) {
+                previewAttr = `data-b2-preview="${escapeAttr(file.storagePath)}" data-b2-name="${escapeAttr(file.name)}"`;
+            }
+        } else if (file.url) {
+            previewHtml = `<img src="${escapeAttr(file.url)}" alt="${escapeAttr(file.name)}" loading="lazy" />`;
+        }
+    }
+
     return `
         <div class="file-card" data-index="${index}">
-            <div class="file-card-preview">
-                ${isImage && file.url
-                    ? `<img src="${escapeAttr(file.url)}" alt="${escapeAttr(file.name)}" loading="lazy" />`
-                    : `<svg xmlns="http://www.w3.org/2000/svg" width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"/><polyline points="14 2 14 8 20 8"/></svg>`
-                }
+            <div class="file-card-preview" ${previewAttr}>
+                ${previewHtml}
             </div>
             <div class="file-card-name" title="${escapeAttr(file.name)}">${escapeHtml(file.name)}</div>
             ${displayPath ? `<div class="file-card-path" title="${escapeAttr(displayPath)}">${escapeHtml(displayPath)}</div>` : ''}
@@ -160,11 +270,94 @@ function renderFileCard(file, index, showPath = false) {
     `;
 }
 
+/**
+ * Lazily request presigned GET URLs for private B2 image previews.
+ */
+async function loadB2Previews(root) {
+    if (!currentPad) return;
+    const targetPadId = currentPad.id;
+    const placeholders = Array.from(root.querySelectorAll('.file-card-preview[data-b2-preview]'));
+    if (placeholders.length === 0) return;
+
+    const accessToken = await getAuthAccessToken();
+    if (!accessToken) return;
+
+    const queue = [...placeholders];
+    const workerCount = Math.min(4, queue.length);
+
+    async function worker() {
+        while (queue.length > 0) {
+            const box = queue.shift();
+            if (!box || !box.isConnected || currentPad?.id !== targetPadId) return;
+
+            const storageKey = box.dataset.b2Preview;
+            const fileName = box.dataset.b2Name || 'preview';
+            if (!storageKey) continue;
+
+            const cacheKey = `${targetPadId}:${storageKey}`;
+            const cached = previewUrlCache.get(cacheKey);
+            let url = cached && cached.expiresAt > Date.now() ? cached.url : null;
+
+            if (!url) {
+                try {
+                    const res = await fetch('/api/b2-presign', {
+                        method: 'POST',
+                        headers: {
+                            'Content-Type': 'application/json',
+                            Authorization: `Bearer ${accessToken}`
+                        },
+                        body: JSON.stringify({
+                            action: 'download',
+                            padId: targetPadId,
+                            storageKey,
+                            fileName,
+                            inline: true
+                        })
+                    });
+                    if (!res.ok) continue;
+
+                    const data = await res.json();
+                    if (!data?.downloadUrl || currentPad?.id !== targetPadId) continue;
+
+                    url = data.downloadUrl;
+                    previewUrlCache.set(cacheKey, {
+                        url,
+                        expiresAt: Date.now() + 4 * 60 * 1000 // Refresh before 5-min expiry
+                    });
+                } catch {
+                    continue;
+                }
+            }
+
+            if (box.isConnected && currentPad?.id === targetPadId && url) {
+                const img = document.createElement('img');
+                img.src = url;
+                img.alt = fileName;
+                img.loading = 'lazy';
+                box.innerHTML = '';
+                box.appendChild(img);
+                box.removeAttribute('data-b2-preview');
+                box.removeAttribute('data-b2-name');
+            }
+        }
+    }
+
+    await Promise.all(Array.from({ length: workerCount }, () => worker()));
+}
+
+function clearPreviewCacheForPad(padId) {
+    const prefix = `${padId}:`;
+    for (const key of previewUrlCache.keys()) {
+        if (key.startsWith(prefix)) {
+            previewUrlCache.delete(key);
+        }
+    }
+}
+
 function bindFileEvents(root) {
     const dropzone = document.getElementById('file-dropzone');
     const fileInput = document.getElementById('file-input');
     const folderInput = document.getElementById('folder-input');
-    const folderBtn = document.getElementById('folder-upload-btn');
 
     // --- Drag & drop (files and folders) ---
     if (dropzone) {
@@ -181,7 +374,6 @@ function bindFileEvents(root) {
             e.preventDefault();
             dropzone.classList.remove('dragover');
 
-            // Try to use DataTransferItem API for folder support
             if (e.dataTransfer.items && e.dataTransfer.items.length > 0) {
                 const entries = [];
                 for (const item of e.dataTransfer.items) {
@@ -189,7 +381,6 @@ function bindFileEvents(root) {
                     if (entry) entries.push(entry);
                 }
 
-                // Check if any entry is a directory
                 const hasDirectory = entries.some((entry) => entry.isDirectory);
                 if (hasDirectory) {
                     const collectedFiles = await collectEntriesFiles(entries);
@@ -198,7 +389,6 @@ function bindFileEvents(root) {
                 }
             }
 
-            // Fallback: plain file drop
             handleFiles(Array.from(e.dataTransfer.files).map((f) => ({ file: f, relativePath: '' })), root);
         });
     }
@@ -223,7 +413,6 @@ function bindFileEvents(root) {
     // --- Folder toggle (collapse/expand) ---
     root.querySelectorAll('[data-folder-toggle]').forEach((btn) => {
         btn.addEventListener('click', (e) => {
-            // Don't toggle if delete button was clicked
             if (e.target.closest('.file-folder-delete-btn')) return;
 
             const folderName = btn.dataset.folderToggle;
@@ -244,27 +433,33 @@ function bindFileEvents(root) {
             if (!confirm(`Delete all files in "${folderName}"?`)) return;
 
             try {
-                // Collect all files in this folder
                 const folderFiles = files.filter((f) => f.folderPath && f.folderPath.split('/')[0] === folderName);
-                const storagePaths = folderFiles.map((f) => f.storagePath).filter(Boolean);
+                const b2Keys = folderFiles
+                    .filter((f) => f.storageProvider === 'b2' && f.storagePath)
+                    .map((f) => f.storagePath);
+                const supabasePaths = folderFiles
+                    .filter((f) => f.storageProvider !== 'b2' && f.storagePath)
+                    .map((f) => f.storagePath);
 
-                // Delete from storage in batch
-                if (storagePaths.length > 0) {
+                if (b2Keys.length > 0) {
+                    await deleteFromB2(currentPad.id, b2Keys);
+                }
+
+                if (supabasePaths.length > 0) {
                     const { error: storageError } = await supabase.storage
                         .from('pad-files')
-                        .remove(storagePaths);
+                        .remove(supabasePaths);
 
                     if (storageError) throw storageError;
                 }
 
-                // Remove from list
                 files = files.filter((f) => !(f.folderPath && f.folderPath.split('/')[0] === folderName));
                 collapsedFolders.delete(folderName);
                 await saveFiles();
                 renderFileUI(root);
                 showToast(`Folder "${folderName}" deleted`, 'success');
             } catch (err) {
-                showToast('Failed to delete folder', 'error');
+                showToast(err.message || 'Failed to delete folder', 'error');
                 console.error(err);
             }
         });
@@ -275,24 +470,63 @@ function bindFileEvents(root) {
         btn.addEventListener('click', async () => {
             const idx = parseInt(btn.dataset.index, 10);
             const file = files[idx];
-            if (!file?.storagePath) return;
+            if (!file) return;
+
+            const originalHtml = btn.innerHTML;
+            btn.disabled = true;
 
             try {
-                const { data, error } = await supabase.storage
-                    .from('pad-files')
-                    .download(file.storagePath);
+                if (file.storageProvider === 'b2' && file.storagePath) {
+                    const accessToken = await getAuthAccessToken();
+                    if (!accessToken) throw new Error('Please sign in again to download files');
 
-                if (error) throw error;
+                    const res = await fetch('/api/b2-presign', {
+                        method: 'POST',
+                        headers: {
+                            'Content-Type': 'application/json',
+                            Authorization: `Bearer ${accessToken}`
+                        },
+                        body: JSON.stringify({
+                            action: 'download',
+                            padId: currentPad.id,
+                            storageKey: file.storagePath,
+                            fileName: file.name,
+                            inline: false
+                        })
+                    });
 
-                const url = URL.createObjectURL(data);
-                const a = document.createElement('a');
-                a.href = url;
-                a.download = file.name;
-                a.click();
-                URL.revokeObjectURL(url);
+                    const data = await res.json().catch(() => ({}));
+                    if (!res.ok || !data?.downloadUrl) {
+                        throw new Error(data?.error || 'Download failed');
+                    }
+
+                    const a = document.createElement('a');
+                    a.href = data.downloadUrl;
+                    a.download = file.name;
+                    a.rel = 'noopener';
+                    document.body.appendChild(a);
+                    a.click();
+                    a.remove();
+                } else if (file.storagePath) {
+                    const { data, error } = await supabase.storage
+                        .from('pad-files')
+                        .download(file.storagePath);
+
+                    if (error) throw error;
+
+                    const url = URL.createObjectURL(data);
+                    const a = document.createElement('a');
+                    a.href = url;
+                    a.download = file.name;
+                    a.click();
+                    URL.revokeObjectURL(url);
+                }
             } catch (err) {
-                showToast('Download failed', 'error');
+                showToast(err.message || 'Download failed', 'error');
                 console.error(err);
+            } finally {
+                btn.disabled = false;
+                btn.innerHTML = originalHtml;
             }
         });
     });
@@ -302,21 +536,26 @@ function bindFileEvents(root) {
         btn.addEventListener('click', async () => {
             const idx = parseInt(btn.dataset.index, 10);
             const file = files[idx];
-            if (!file?.storagePath) return;
+            if (!file) return;
 
             try {
-                const { error: storageError } = await supabase.storage
-                    .from('pad-files')
-                    .remove([file.storagePath]);
+                if (file.storageProvider === 'b2' && file.storagePath) {
+                    await deleteFromB2(currentPad.id, [file.storagePath]);
+                    previewUrlCache.delete(`${currentPad.id}:${file.storagePath}`);
+                } else if (file.storagePath) {
+                    const { error: storageError } = await supabase.storage
+                        .from('pad-files')
+                        .remove([file.storagePath]);
 
-                if (storageError) throw storageError;
+                    if (storageError) throw storageError;
+                }
 
                 files.splice(idx, 1);
                 await saveFiles();
                 renderFileUI(root);
                 showToast('File deleted', 'success');
             } catch (err) {
-                showToast('Failed to delete file', 'error');
+                showToast(err.message || 'Failed to delete file', 'error');
                 console.error(err);
             }
         });
@@ -342,7 +581,6 @@ async function collectEntriesFiles(entries) {
             const dirPath = parentPath ? `${parentPath}/${entry.name}` : entry.name;
             const dirReader = entry.createReader();
 
-            // Read all entries (readEntries may return partial results)
             let allEntries = [];
             let batch;
             do {
@@ -374,108 +612,250 @@ async function handleFiles(fileEntries, root) {
     const profile = getCurrentProfile();
     if (!profile || !currentPad) return;
 
+    const accessToken = await getAuthAccessToken();
+    if (!accessToken) {
+        showToast('Session expired — please sign in again', 'error');
+        return;
+    }
+
+    const useB2 = await ensureB2Status();
+    const activeLimit = useB2 ? MAX_B2_FILE_SIZE : MAX_SUPABASE_FILE_SIZE;
+    const activeLimitLabel = useB2 ? '500MB' : '50MB';
+
     const total = fileEntries.length;
-    let uploaded = 0;
-    let skipped = 0;
+    let processed = 0;
+    let succeeded = 0;
 
-    // Show progress bar
-    showUploadProgress(0, total);
+    showUploadProgress(0, `Preparing ${total} file${total !== 1 ? 's' : ''}…`);
 
-    for (const entry of fileEntries) {
+    for (let i = 0; i < fileEntries.length; i++) {
+        const entry = fileEntries[i];
         const file = entry.file;
         const relativePath = entry.relativePath || '';
 
-        // Validate size
-        if (file.size > MAX_FILE_SIZE) {
-            showToast(`${file.name} exceeds 50MB limit`, 'warning');
-            skipped++;
-            uploaded++;
-            updateUploadProgress(uploaded, total);
+        if (file.size > activeLimit) {
+            showToast(`${file.name} exceeds ${activeLimitLabel} limit`, 'warning');
+            processed++;
+            updateUploadProgress(Math.round((processed / total) * 100), `Skipped ${file.name}`);
             continue;
         }
 
-        // Skip hidden/system files
         if (file.name.startsWith('.')) {
-            skipped++;
-            uploaded++;
-            updateUploadProgress(uploaded, total);
+            processed++;
+            updateUploadProgress(Math.round((processed / total) * 100), `Skipped ${file.name}`);
             continue;
         }
 
         try {
-            // Generate safe storage path
-            const ext = file.name.split('.').pop() || 'bin';
-            const safeName = `${Date.now()}_${Math.random().toString(36).substring(2, 8)}.${ext}`;
-            const storagePath = `${currentPad.id}/${safeName}`;
-
-            // Upload to Supabase Storage
-            const { error: uploadError } = await supabase.storage
-                .from('pad-files')
-                .upload(storagePath, file, {
-                    cacheControl: '3600',
-                    upsert: false
-                });
-
-            if (uploadError) throw uploadError;
-
-            // Get public URL for images
-            let url = null;
-            if (IMAGE_TYPES.includes(file.type)) {
-                const { data: urlData } = supabase.storage
-                    .from('pad-files')
-                    .getPublicUrl(storagePath);
-                url = urlData?.publicUrl || null;
-            }
-
-            // Compute folder path from relative path (everything before the filename)
+            let fileRecord = null;
             const folderPath = relativePath
                 ? relativePath.split('/').slice(0, -1).join('/')
                 : '';
 
-            // Add to files list
-            files.push({
-                name: file.name,
-                type: file.type,
-                size: file.size,
-                storagePath,
-                url,
-                folderPath: folderPath || null,
-                relativePath: relativePath || null,
-                uploadedAt: new Date().toISOString(),
-                uploadedBy: profile.id
-            });
+            const onProgress = (loadedBytes, totalBytes) => {
+                const fileFraction = totalBytes > 0 ? loadedBytes / totalBytes : 1;
+                const overallPercent = Math.min(99, Math.round(((processed + fileFraction) / total) * 100));
+                const filePercent = totalBytes > 0 ? Math.round(fileFraction * 100) : 100;
+                const label = total === 1
+                    ? `Uploading ${file.name} (${filePercent}% · ${formatFileSize(loadedBytes)} / ${formatFileSize(totalBytes)})`
+                    : `File ${i + 1}/${total} · ${file.name} (${filePercent}%)`;
+                updateUploadProgress(overallPercent, label);
+            };
+
+            let fallbackToSupabase = !useB2;
+
+            if (useB2) {
+                try {
+                    const storageKey = await uploadToB2(file, currentPad.id, accessToken, onProgress);
+                    fileRecord = {
+                        name: file.name,
+                        type: file.type,
+                        size: file.size,
+                        storageProvider: 'b2',
+                        storagePath: storageKey,
+                        url: null,
+                        folderPath: folderPath || null,
+                        relativePath: relativePath || null,
+                        uploadedAt: new Date().toISOString(),
+                        uploadedBy: profile.id
+                    };
+                } catch (b2Err) {
+                    if (b2Err.notConfigured) {
+                        b2Configured = false;
+                        updateStorageHint(false);
+                        if (file.size <= MAX_SUPABASE_FILE_SIZE) {
+                            fallbackToSupabase = true;
+                        } else {
+                            throw new Error('Backblaze B2 is not configured for files over 50MB');
+                        }
+                    } else {
+                        throw b2Err;
+                    }
+                }
+            }
+
+            if (fallbackToSupabase) {
+                onProgress(0, file.size);
+                const uploaded = await uploadToSupabase(file, currentPad.id);
+                fileRecord = {
+                    name: file.name,
+                    type: file.type,
+                    size: file.size,
+                    storageProvider: 'supabase',
+                    storagePath: uploaded.storagePath,
+                    url: uploaded.url,
+                    folderPath: folderPath || null,
+                    relativePath: relativePath || null,
+                    uploadedAt: new Date().toISOString(),
+                    uploadedBy: profile.id
+                };
+            }
+
+            if (fileRecord) {
+                files.push(fileRecord);
+                succeeded++;
+            }
         } catch (err) {
-            showToast(`Failed to upload ${file.name}`, 'error');
+            showToast(`Failed to upload ${file.name}: ${err.message || 'Unknown error'}`, 'error');
             console.error(err);
         }
 
-        uploaded++;
-        updateUploadProgress(uploaded, total);
+        processed++;
+        updateUploadProgress(Math.round((processed / total) * 100), `Uploaded ${processed} of ${total}…`);
     }
 
-    // Save and re-render
     await saveFiles();
     hideUploadProgress();
     renderFileUI(root);
 
-    const successCount = uploaded - skipped;
-    if (successCount > 0) {
-        showToast(`${successCount} file${successCount !== 1 ? 's' : ''} uploaded`, 'success');
+    if (succeeded > 0) {
+        showToast(`${succeeded} file${succeeded !== 1 ? 's' : ''} uploaded`, 'success');
     }
 }
 
-function showUploadProgress(current, total) {
+async function uploadToB2(file, padId, accessToken, onProgress) {
+    const presignRes = await fetch('/api/b2-presign', {
+        method: 'POST',
+        headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${accessToken}`
+        },
+        body: JSON.stringify({
+            action: 'upload',
+            padId,
+            fileName: file.name,
+            fileSize: file.size
+        })
+    });
+
+    const presignData = await presignRes.json().catch(() => ({}));
+    if (presignRes.status === 503 || presignData?.configured === false) {
+        const err = new Error(presignData?.error || 'Backblaze B2 is not configured');
+        err.notConfigured = true;
+        throw err;
+    }
+
+    if (!presignRes.ok || !presignData?.uploadUrl || !presignData?.storageKey) {
+        throw new Error(presignData?.error || `Upload presign failed (${presignRes.status})`);
+    }
+
+    await putFileWithProgress(presignData.uploadUrl, file, onProgress);
+    return presignData.storageKey;
+}
+
+function putFileWithProgress(uploadUrl, file, onProgress) {
+    return new Promise((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        xhr.open('PUT', uploadUrl);
+        xhr.setRequestHeader('Content-Type', file.type || 'application/octet-stream');
+
+        xhr.upload.onprogress = (e) => {
+            if (e.lengthComputable && onProgress) {
+                onProgress(e.loaded, e.total);
+            }
+        };
+
+        xhr.onload = () => {
+            if (xhr.status >= 200 && xhr.status < 300) {
+                if (onProgress) onProgress(file.size, file.size);
+                resolve();
+            } else {
+                reject(new Error(`B2 upload failed (${xhr.status})`));
+            }
+        };
+
+        xhr.onerror = () => {
+            reject(new Error('Upload blocked — verify Backblaze B2 CORS rules allow PUT from this site'));
+        };
+
+        xhr.send(file);
+    });
+}
+
+async function uploadToSupabase(file, padId) {
+    const ext = file.name.split('.').pop() || 'bin';
+    const safeName = `${Date.now()}_${Math.random().toString(36).substring(2, 8)}.${ext}`;
+    const storagePath = `${padId}/${safeName}`;
+
+    const { error: uploadError } = await supabase.storage
+        .from('pad-files')
+        .upload(storagePath, file, {
+            cacheControl: '3600',
+            upsert: false
+        });
+
+    if (uploadError) throw uploadError;
+
+    let url = null;
+    if (IMAGE_TYPES.includes(file.type)) {
+        const { data: urlData } = supabase.storage
+            .from('pad-files')
+            .getPublicUrl(storagePath);
+        url = urlData?.publicUrl || null;
+    }
+
+    return { storagePath, url };
+}
+
+async function deleteFromB2(padId, keys) {
+    const accessToken = await getAuthAccessToken();
+    if (!accessToken) {
+        throw new Error('Session expired — please sign in again');
+    }
+
+    const res = await fetch('/api/b2-delete', {
+        method: 'POST',
+        headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${accessToken}`
+        },
+        body: JSON.stringify({ padId, keys })
+    });
+
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+        throw new Error(data?.error || 'Failed to delete file from Backblaze B2');
+    }
+    return data;
+}
+
+async function getAuthAccessToken() {
+    const { data } = await supabase.auth.getSession();
+    return data?.session?.access_token || null;
+}
+
+function showUploadProgress(percent, text) {
     const container = document.getElementById('upload-progress');
     if (!container) return;
     container.classList.remove('hidden');
-    updateUploadProgress(current, total);
+    updateUploadProgress(percent, text);
 }
 
-function updateUploadProgress(current, total) {
+function updateUploadProgress(percent, text) {
     const bar = document.getElementById('upload-progress-bar');
-    const text = document.getElementById('upload-progress-text');
-    if (bar) bar.style.width = `${Math.round((current / total) * 100)}%`;
-    if (text) text.textContent = `Uploading ${current} of ${total}…`;
+    const textEl = document.getElementById('upload-progress-text');
+    if (bar) bar.style.width = `${Math.max(0, Math.min(100, percent))}%`;
+    if (textEl) textEl.textContent = text;
 }
 
 function hideUploadProgress() {

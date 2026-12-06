@@ -11,7 +11,7 @@ import { initSidebar, loadPads, setActivePad, removePadFromList, updatePadInList
 import { renderNoteEditor, saveNoteIfDirty } from './editor.js';
 import { renderCodeEditor, saveCodeIfDirty } from './code-editor.js';
 import { renderChecklistEditor, saveChecklistIfDirty } from './checklist.js';
-import { renderFilePad } from './file-pad.js';
+import { renderFilePad, cleanupPadStorage } from './file-pad.js';
 import { initPermissionsModal, openPermissionsModal } from './permissions-modal.js';
 import { renderAdminPanel } from './admin-panel.js';
 
@@ -426,7 +426,11 @@ function setupHeaderControls() {
         if (!currentPad) return;
         if (!confirm(`Are you sure you want to delete "${currentPad.title}"?`)) return;
 
-        const { error } = await supabase.from('pads').delete().eq('id', currentPad.id);
+        const padToDelete = currentPad;
+        // Clean up cloud storage files while pad record & permissions still exist
+        await cleanupPadStorage(padToDelete);
+
+        const { error } = await supabase.from('pads').delete().eq('id', padToDelete.id);
         if (error) {
             showToast('Failed to delete pad', 'error');
             console.error(error);
@@ -434,7 +438,7 @@ function setupHeaderControls() {
         }
 
         showToast('Pad deleted', 'info');
-        removePadFromList(currentPad.id);
+        removePadFromList(padToDelete.id);
         resetToEmptyState();
     });
 
